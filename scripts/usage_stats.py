@@ -7,7 +7,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
-from usage_data import LABELS, PROVIDERS, WINDOWS, cached_usage
+from usage_data import LABELS, PROVIDERS, WINDOWS, stored_usage
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -53,6 +53,19 @@ def reset_credits_page(data: dict) -> None:
             if credit["expires_at"] is None or credit["expires_at"] > now
         ]
         print(f"  {BOLD}Usage resets{RESET}  {len(credits)} available")
+        if any("scope" in credit for credit in credits):
+            groups = {}
+            for credit in credits:
+                key = (credit.get("scope", "All limits"), credit["expires_at"])
+                groups[key] = groups.get(key, 0) + 1
+            for (scope, expiry), count in groups.items():
+                if expiry is None:
+                    description = "expiry not reported"
+                else:
+                    date = datetime.fromtimestamp(expiry)
+                    description = f"expires {date:%b %d %Y, %H:%M}  ({fmt_delta(expiry - now)} left)"
+                print(f"    {DIM}{count}× {scope:<14} {description}{RESET}")
+            return
         for index, credit in enumerate(credits, 1):
             expiry = credit["expires_at"]
             if expiry is None:
@@ -68,10 +81,13 @@ def provider_page(provider: str, data: dict) -> None:
     if data.get("error"):
         print(f"  {RED}{data['error']}{RESET}")
         return
+    if data.get("stale_error"):
+        age = fmt_delta(int(time.time() - data.get("read_at", data.get("fetched_at", 0))))
+        print(f"  {ORANGE}Showing reading from {age} ago ({data['stale_error']}){RESET}")
     selected_windows = data.get("details") or [
         data["windows"][window] for window in WINDOWS[provider] if window in data["windows"]
     ]
-    for selected in selected_windows:
+    for selected in [*selected_windows, *data.get("scoped", [])]:
         pct = selected["remaining"]
         reset_at = selected["reset_at"]
         reset = "--"
@@ -81,7 +97,13 @@ def provider_page(provider: str, data: dict) -> None:
             reset = f"{delta:<8} {date:%b %d %H:%M}"
         print(f"  {selected['label']:<32} {colour_for(pct)}{BOLD}{pct:3d}%{RESET}"
               f"  {bar(pct)}    {DIM}{reset}{RESET}")
-    if provider == "codex":
+    if data.get("extra_usage"):
+        extra = data["extra_usage"]
+        print(f"  {BOLD}Extra usage{RESET}  {extra['used']:,.2f} / {extra['limit']:,.2f} "
+              f"{extra['currency']} spent this month")
+    if provider == "codex" and data.get("credit_balance") is not None:
+        print(f"  {BOLD}Credits left{RESET}  {data['credit_balance']:,.0f}")
+    if provider in ("claude", "codex"):
         reset_credits_page(data)
     if data.get("credits_used") is not None:
         print(f"  {DIM}{data['credits_used']:,.0f} AI credits used this month{RESET}")
@@ -99,9 +121,14 @@ def main() -> None:
     providers = PROVIDERS if args.provider == "all" else (args.provider,)
     print(f"{BOLD}AGENT USAGE{RESET}  {DIM}Account quotas · remaining allowance{RESET}", flush=True)
     print(f"\n  {DIM}{'Window':<32} {'Left':>4}  {'':<{BAR_WIDTH}}    Resets in{RESET}")
+    ages = []
     for provider in providers:
-        provider_page(provider, cached_usage(provider, args.nonce))
-    print(f"\n{DIM}Read-only usage · cached for 2 minutes · arrows scroll · Esc / q closes{RESET}")
+        data = stored_usage(provider)
+        provider_page(provider, data)
+        ages.append(time.time() - data.get("fetched_at", time.time()))
+    oldest = int(max(ages, default=0))
+    age = "just now" if oldest < 60 else f"{fmt_delta(oldest)} ago"
+    print(f"\n{DIM}Cached readings, oldest {age} · arrows scroll · Esc / q closes{RESET}")
 
 
 if __name__ == "__main__":

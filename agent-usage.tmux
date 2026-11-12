@@ -134,6 +134,18 @@ bind_mouse() {
         "run-shell '\"$menu\" menu #{mouse_status_range}'" "$right"
 }
 
+# Opt-in: `@agent_party_key` binds the board popup, `@agent_party_sidebar_key` toggles the
+# sidebar in every window; `set -g @agent_party_sidebar on` keeps it across restarts.
+bind_party_board() {
+    local key sidebar_key
+    key="$(tmux show-option -gqv @agent_party_key)"
+    sidebar_key="$(tmux show-option -gqv @agent_party_sidebar_key)"
+    [ -z "$sidebar_key" ] || tmux bind-key "$sidebar_key" run-shell -b "python3 \"$CURRENT_DIR/scripts/party_sidebar.py\" toggle"
+    [ -z "$key" ] || tmux bind-key "$key" display-popup -w 90% -h 60% -T " Agents " \
+        -s "bg=black,fg=colour252" -S "bg=black,fg=colour39" \
+        -E "python3 \"$CURRENT_DIR/scripts/party_board.py\""
+}
+
 main() {
     ensure_option @agent_usage_window_claude "5h"
     ensure_option @agent_usage_window_codex "5h"
@@ -145,6 +157,9 @@ main() {
     update_tmux_option "status-left"
     python3 "$CURRENT_DIR/scripts/usage_top.py" configure || return
     bind_mouse
+    bind_party_board
+    python3 "$CURRENT_DIR/scripts/party_sidebar.py" configure
+    python3 "$CURRENT_DIR/scripts/party_line.py" configure
 }
 
 main

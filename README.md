@@ -41,6 +41,7 @@ bind u display-popup -w 90% -h 80% -T " Agent usage " -s "bg=black,fg=colour252"
 - Set `@agent_usage_top off` and reload the plugin to remove usage panes and their lifecycle hooks. Normal work panes and status options are left untouched.
 - Individual placeholders remain available for traditional status-left/right layouts: `#{claude_usage}`, `#{codex_usage}`, `#{copilot_usage}`, `#{opencodego_usage}`, `#{antigravity_usage}`, and `#{grok_usage}`.
 - `#{agent_usage}` retains the original Claude/Codex pair. `#{agent_usage_all}` displays all six.
+- The dashboard opens instantly from cached readings and never fetches; the top strip and status bars refresh the cache.
 - The dashboard and bars share one private cache per provider in `${XDG_CACHE_HOME:-~/.cache}/agent-usage-tmux`. Successful snapshots last 120 seconds; failures last 30 seconds. Credentials are never cached.
 - Traditional status widgets support right-click **Refresh now** to bypass cached snapshots. The top strip is non-interactive; changing `@agent_usage_nonce` forces a fresh snapshot on its next refresh.
 - The plugin preserves your `status-interval`, existing bindings outside usage bars, and mouse preference. Top panes refresh only in active windows and do not receive keyboard input.

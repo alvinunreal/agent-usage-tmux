@@ -23,6 +23,7 @@ import fetch_claude_usage as claude
 import usage_data as usage
 import usage_top as top
 import usage_stats as stats
+import party_data as party
 
 
 class ParsingTests(unittest.TestCase):
@@ -158,6 +159,94 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(request.method, "GET")
         self.assertIsNone(request.data)
         self.assertEqual(claude.parse_utilisation(headers, "5h")[:2], (58, 1796083200))
+
+    def test_claude_requests_reset_inventory_and_retries_without_it(self):
+        payload = {"five_hour": {"utilization": 10, "resets_at": "2026-12-01T00:00:00Z"}}
+        rejected = claude.HTTPError("u", 400, "bad", {}, io.BytesIO(b"{}"))
+        with patch.object(claude, "claude_version", return_value="2.1.322"), \
+             patch.object(claude, "urlopen") as opener:
+            response = io.StringIO(json.dumps(payload))
+            opener.side_effect = [rejected, contextlib.nullcontext(response)]
+            self.assertEqual(claude.fetch_payload(claude.DEFAULT_MESSAGES_URL, "t", 15), payload)
+        first, second = (call.args[0] for call in opener.call_args_list)
+        self.assertTrue(first.full_url.endswith("?cedar_ember=1"))
+        self.assertEqual(first.get_header("User-agent"), "claude-cli/2.1.322 (external, cli)")
+        self.assertEqual(second.full_url, claude.DEFAULT_MESSAGES_URL)
+
+    def test_claude_uses_the_login_that_expires_last(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "credentials.json"
+            path.write_text(json.dumps({"claudeAiOauth": {"accessToken": "file", "expiresAt": 1}}))
+            with patch.object(claude, "keychain_oauth",
+                              return_value={"accessToken": "keychain", "expiresAt": 2}):
+                self.assertEqual(claude.load_credentials(path), "keychain")
+            with patch.object(claude, "keychain_oauth", return_value={}):
+                self.assertEqual(claude.load_credentials(path), "file")
+                with self.assertRaises(SystemExit):
+                    claude.load_credentials(Path(directory) / "missing.json")
+
+    def test_claude_rate_limit_carries_retry_after_and_does_not_retry(self):
+        limited = claude.HTTPError("u", 429, "slow", {"Retry-After": "474"}, io.BytesIO(b""))
+        with patch.object(claude, "claude_version", return_value="2.1.0"), \
+             patch.object(claude, "urlopen", side_effect=limited) as opener, \
+             self.assertRaises(claude.RateLimited) as caught:
+            claude.fetch_payload(claude.DEFAULT_MESSAGES_URL, "t", 15)
+        self.assertEqual(caught.exception.retry_after, 474)
+        self.assertEqual(opener.call_count, 1)
+
+    def test_claude_reset_inventory_counts_available_resets_only(self):
+        now = 1794330000
+        block = {"eligible": True, "grants": [
+            {"id": "secret", "resets_left": 2, "resets_total": 2, "paused": False,
+             "starts_at": "2026-11-01T00:00:00Z", "ends_at": "2026-12-01T00:00:00Z"},
+            {"resets_left": 1, "paused": False, "starts_at": None, "ends_at": None},
+            {"resets_left": 1, "paused": True, "ends_at": "2026-12-01T00:00:00Z"},
+            {"resets_left": 1, "paused": False, "ends_at": "2000-01-01T00:00:00Z"},
+            {"resets_left": 1, "paused": False, "starts_at": "2030-01-01T00:00:00Z"},
+            {"resets_left": 0, "resets_total": 1, "paused": False},
+            {"resets_left": 3, "resets_total": 1, "paused": False},
+            {"resets_left": 1, "ends_at": "2026-12-01T00:00:00Z"},
+            {"resets_left": 1, "paused": False, "ends_at": "not a date"},
+        ]}
+        result = usage.parse_claude_reset_credits(block, now)
+        self.assertEqual([credit["expires_at"] for credit in result],
+                         [1796083200, 1796083200, None])
+        self.assertNotIn("secret", json.dumps(result))
+        for block in (None, {}, {"eligible": False, "grants": []},
+                      {"eligible": True, "grants": [{"resets_left": 51, "paused": False}]}):
+            with self.subTest(block=block):
+                self.assertIsNone(usage.parse_claude_reset_credits(block, now))
+        self.assertEqual(usage.parse_claude_reset_credits(
+            {"eligible": True, "grants": []}, now), [])
+
+    def test_claude_model_scoped_resets_are_labelled(self):
+        block = {"eligible": True, "grants": [
+            {"resets_left": 1, "paused": False, "ends_at": "2026-12-10T22:00:00+00:00",
+             "clears": ["five_hour", "seven_day", "seven_day_overage_included"]},
+            {"resets_left": 1, "paused": False, "ends_at": "2027-03-09T07:59:00+00:00",
+             "clears": ["five_hour", "seven_day_overage_included"]},
+        ]}
+        result = usage.parse_claude_reset_credits(block, 1794330000, "Fable")
+        self.assertEqual([credit["scope"] for credit in result], ["All limits", "Fable only"])
+        with patch.object(stats.time, "time", return_value=1794330000), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            stats.provider_page("claude", {
+                "windows": {"weekly": usage.meter(41, None, "Weekly")},
+                "reset_credits": result + [result[1]],
+            })
+        text = top.ANSI.sub("", output.getvalue())
+        self.assertIn("Usage resets  3 available", text)
+        self.assertIn("1× All limits", text)
+        self.assertIn("2× Fable only", text)
+
+    def test_claude_popup_lists_reset_credits(self):
+        with patch.object(stats.time, "time", return_value=1794330000), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            stats.provider_page("claude", {
+                "windows": {"weekly": usage.meter(41, None, "Weekly")},
+                "reset_credits": [{"expires_at": 1796083200}],
+            })
+        self.assertIn("Usage resets  1 available", top.ANSI.sub("", output.getvalue()))
 
     def test_codex_primary_can_be_weekly(self):
         payload = {"rate_limit": {"primary_window": {
@@ -365,6 +454,28 @@ class CacheTests(unittest.TestCase):
                 self.assertEqual(fetch.call_count, 1)
             with patch.object(usage.time, "time", return_value=1030):
                 usage.cached_usage("copilot")
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_claude_rate_limit_backs_off_and_keeps_last_reading(self):
+        good = {"windows": {"weekly": usage.meter(40, 2000000000, "Weekly")}}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"XDG_CACHE_HOME": directory}):
+            with patch.object(usage, "fetch_provider", return_value=good), \
+                 patch.object(usage.time, "time", return_value=1000):
+                usage.cached_usage("claude")
+            with patch.object(usage, "fetch_provider",
+                              side_effect=claude.RateLimited(3600)) as fetch:
+                with patch.object(usage.time, "time", return_value=1200):
+                    result = usage.cached_usage("claude")
+                self.assertEqual(result["windows"]["weekly"]["remaining"], 40)
+                self.assertIn("429", result["stale_error"])
+                self.assertEqual(result["read_at"], 1000)
+                # Retry-After is capped at 300s, so an hour-long header cannot stick the strip.
+                with patch.object(usage.time, "time", return_value=1400):
+                    usage.cached_usage("claude", "manual-refresh")
+                self.assertEqual(fetch.call_count, 1)
+                with patch.object(usage.time, "time", return_value=1501):
+                    usage.cached_usage("claude")
                 self.assertEqual(fetch.call_count, 2)
 
     def test_legacy_http_error_body_is_not_cached(self):
@@ -654,6 +765,34 @@ class TmuxIntegrationTests(unittest.TestCase):
                 if self.tmux("show-option", "-gqv", "@usage_popup_closed").stdout.strip() == "0":
                     os.write(self.master, b"q")
                 self.tmux("set-environment", "-gu", "XDG_CACHE_HOME")
+
+
+class PartyDataTests(unittest.TestCase):
+    def test_agent_found_under_wrapper_and_descendants(self):
+        table = party.parse_processes(
+            "10 1 -fish\n11 10 node /opt/bin/codex --flag\n12 11 helper\n20 1 -fish\n21 20 vim")
+        self.assertEqual(party.pane_agent("10", table), "codex")
+        self.assertIsNone(party.pane_agent("20", table))
+
+    def test_blocking_prompt_waits_and_changing_screen_works(self):
+        status, state = party.screen_state("hello", None, 100.0)
+        self.assertEqual(status, "idle")
+        status, state = party.screen_state("hello world", state, 101.0)
+        self.assertEqual(status, "working")
+        status, _ = party.screen_state("hello world", state, 110.0)
+        self.assertEqual(status, "idle")
+        status, _ = party.screen_state("Allow once? (y/n)", state, 111.0)
+        self.assertEqual(status, "waiting")
+
+    def test_agent_that_stops_while_hidden_is_done_until_seen(self):
+        previous = {"members": [{"pane": "%1", "status": "working"}], "screens": {}, "unseen": []}
+        with patch.object(party, "parse_panes", return_value=[{
+                "session_name": "a", "window_id": "@1", "window_index": "1", "window_name": "t", "window_active": "0",
+                "session_attached": "1", "pane_id": "%1", "pane_active": "1", "pane_pid": "10",
+                "pane_current_path": "/"}]), \
+             patch.object(party, "parse_processes", return_value={"10": ("1", ["codex"])}), \
+             patch.object(party, "run", return_value="idle"):
+            self.assertEqual(party.collect(previous, 100.0)["members"][0]["status"], "done")
 
 
 if __name__ == "__main__":

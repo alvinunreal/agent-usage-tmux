@@ -255,6 +255,47 @@ def parse_codex_reset_credits(payload: dict, now: float) -> list[dict]:
         credit["expires_at"] is None, credit["expires_at"] or 0))
 
 
+def parse_claude_reset_credits(block, now: float, scoped_model: str = "") -> list[dict] | None:
+    """Saved Claude limit resets ("Reset for free"), one entry per available reset.
+
+    Returns None when the account is not eligible or the block is absent. Grant ids are
+    redemption handles and are never read.
+    """
+    if not isinstance(block, dict) or block.get("eligible") is not True:
+        return None
+    grants = block.get("grants")
+    if not isinstance(grants, list) or len(grants) > 200:
+        return None
+    available = []
+    for grant in grants:
+        if not isinstance(grant, dict) or not isinstance(grant.get("paused"), bool):
+            continue
+        left = grant.get("resets_left")
+        total = grant.get("resets_total")
+        if (not isinstance(left, int) or isinstance(left, bool) or left < 0
+                or (total is not None and (not isinstance(total, int) or total < left))):
+            continue
+        try:
+            starts_at = timestamp(grant.get("starts_at"))
+            ends_at = timestamp(grant.get("ends_at"))
+        except (TypeError, ValueError, UsageError):
+            continue
+        if (grant["paused"] or left == 0 or (starts_at is not None and starts_at > now)
+                or (ends_at is not None and ends_at <= now)):
+            continue
+        if len(available) + left > 50:
+            return None
+        # `clears` names the limits a reset wipes. Without `seven_day` it is a model-scoped
+        # reset (e.g. Fable launch grants) that leaves the main weekly limit untouched.
+        clears = grant.get("clears")
+        scope = "All limits"
+        if isinstance(clears, list) and "seven_day" not in clears:
+            scope = f"{scoped_model or 'Model'} only"
+        available.extend({"expires_at": ends_at, "scope": scope} for _ in range(left))
+    return sorted(available, key=lambda credit: (
+        credit["expires_at"] is None, credit["expires_at"] or 0))
+
+
 def grok_token() -> str:
     if os.environ.get("GROK_OAUTH_TOKEN"):
         token = os.environ["GROK_OAUTH_TOKEN"]
@@ -439,8 +480,10 @@ def fetch_provider(provider: str) -> dict:
         return parse_opencode(request_json(
             "https://opencode.ai/zen/go/v1/usage", opencode_token()), time.time())
     if provider == "claude":
+        token = claude.load_credentials(claude.DEFAULT_CREDENTIALS_PATH)
+        payload = claude.fetch_payload(claude.DEFAULT_MESSAGES_URL, token, 15)
         headers = claude.fetch_rate_limit_headers(
-            claude.DEFAULT_MESSAGES_URL, claude.load_credentials(claude.DEFAULT_CREDENTIALS_PATH), 15)
+            claude.DEFAULT_MESSAGES_URL, token, 15, payload)
         windows = {}
         for key, source in (("5h", "5h"), ("weekly", "7d")):
             if f"anthropic-ratelimit-unified-{source}-utilization" in headers:
@@ -448,7 +491,28 @@ def fetch_provider(provider: str) -> dict:
                 windows[key] = meter(pct, reset, "5 hours" if key == "5h" else "Weekly")
         if not windows:
             raise UsageError("Claude returned no usage windows")
-        return {"windows": windows}
+        data = {"windows": windows}
+        scoped = []
+        for limit in payload.get("limits") or []:
+            model = ((limit.get("scope") or {}).get("model") or {}).get("display_name")
+            if limit.get("kind") == "weekly_scoped" and model:
+                scoped.append(meter(100 - number(limit.get("percent")),
+                                    limit.get("resets_at"), f"Weekly {model}"))
+        if scoped:
+            data["scoped"] = scoped
+        spend = payload.get("spend") or {}
+        if spend.get("enabled") and (spend.get("limit") or {}).get("amount_minor") is not None:
+            def money(value):
+                return number(value["amount_minor"]) / 10 ** value.get("exponent", 2)
+            data["extra_usage"] = {
+                "used": money(spend["used"]), "limit": money(spend["limit"]),
+                "currency": spend["limit"].get("currency", "")}
+        models = [limit["label"][len("Weekly "):] for limit in scoped]
+        reset_credits = parse_claude_reset_credits(
+            payload.get("cedar_ember"), time.time(), models[0] if len(models) == 1 else "")
+        if reset_credits is not None:
+            data["reset_credits"] = reset_credits
+        return data
     if provider == "codex":
         token, account = codex.load_auth(codex.DEFAULT_AUTH_PATH)
         payload = codex.fetch_usage(codex.DEFAULT_URL, token, account, 15, "")
@@ -466,6 +530,11 @@ def fetch_provider(provider: str) -> dict:
         if not windows:
             raise UsageError("Codex returned no usage windows")
         data = {"windows": windows}
+        balance = (payload.get("credits") or {}).get("balance")
+        try:
+            data["credit_balance"] = float(balance)
+        except (TypeError, ValueError):
+            pass
         try:
             inventory = request_json(
                 "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits",
@@ -490,6 +559,14 @@ def cache_directory() -> Path:
     return path
 
 
+def stored_usage(provider: str) -> dict:
+    """Last cached snapshot without fetching; the popup never triggers network calls."""
+    try:
+        return read_json(cache_directory() / f"{provider}.json")
+    except (OSError, json.JSONDecodeError):
+        return {"windows": {}, "error": "no cached reading yet; the status strip fills it"}
+
+
 def cached_usage(provider: str, nonce: str = "0") -> dict:
     directory = cache_directory()
     path = directory / f"{provider}.json"
@@ -505,8 +582,17 @@ def cached_usage(provider: str, nonce: str = "0") -> dict:
             age = time.time() - cached.get("fetched_at", 0)
             if cached.get("nonce") == nonce and 0 <= age < ttl:
                 return cached
+            if time.time() < cached.get("retry_at", 0):
+                # Honour the (capped) Retry-After, even on a manual refresh.
+                return cached
+        retry_at = None
         try:
             data = fetch_provider(provider)
+        except claude.RateLimited as exc:
+            # Servers have sent Retry-After: 3600 for blocks that lifted within minutes,
+            # so cap the wait instead of leaving the strip stuck for an hour.
+            retry_at = time.time() + min(300, max(60, exc.retry_after or 300))
+            data = {"windows": {}, "error": "HTTP 429; rate limited, retrying later"}
         except SystemExit as exc:
             # Legacy fetchers report errors via SystemExit; don't persist raw API bodies.
             message = str(exc).split(": ", 1)[0]
@@ -514,6 +600,17 @@ def cached_usage(provider: str, nonce: str = "0") -> dict:
         except (UsageError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
             message = str(exc) if isinstance(exc, UsageError) else f"cannot read {LABELS[provider]} usage ({type(exc).__name__})"
             data = {"windows": {}, "error": message}
+        previous = cached if path.exists() else {}
+        read_at = previous.get("read_at", previous.get("fetched_at", 0))
+        if (data.get("error") and previous.get("windows") and not previous.get("error")
+                and time.time() - read_at < 3 * 3600):
+            # Keep showing the last good reading through transient failures such as HTTP 429.
+            data = {**previous, "stale_error": data["error"], "read_at": read_at}
+        elif not data.get("error"):
+            data["read_at"] = time.time()
+        data.pop("retry_at", None)
+        if retry_at:
+            data["retry_at"] = retry_at
         data.update(provider=provider, fetched_at=time.time(), nonce=nonce)
         with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
             temporary = Path(handle.name)
