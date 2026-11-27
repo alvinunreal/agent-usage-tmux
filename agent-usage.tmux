@@ -134,13 +134,14 @@ bind_mouse() {
         "run-shell '\"$menu\" menu #{mouse_status_range}'" "$right"
 }
 
-# Opt-in: `@agent_party_key` binds the board popup, `@agent_party_sidebar_key` toggles the
-# sidebar in every window; `set -g @agent_party_sidebar on` keeps it across restarts.
+# Opt-in: `@agent_party_key` binds the board popup, `@agent_hud_key` toggles the HUD
+# (top usage strip + agent sidebar) in every window; the HUD state persists in
+# `@agent_usage_top` and `@agent_party_sidebar`.
 bind_party_board() {
-    local key sidebar_key
+    local key hud_key
     key="$(tmux show-option -gqv @agent_party_key)"
-    sidebar_key="$(tmux show-option -gqv @agent_party_sidebar_key)"
-    [ -z "$sidebar_key" ] || tmux bind-key "$sidebar_key" run-shell -b "python3 \"$CURRENT_DIR/scripts/party_sidebar.py\" toggle"
+    hud_key="$(tmux show-option -gqv @agent_hud_key)"
+    [ -z "$hud_key" ] || tmux bind-key "$hud_key" run-shell -b "python3 \"$CURRENT_DIR/scripts/hud.py\" toggle"
     [ -z "$key" ] || tmux bind-key "$key" display-popup -w 90% -h 60% -T " Agents " \
         -s "bg=black,fg=colour252" -S "bg=black,fg=colour39" \
         -E "python3 \"$CURRENT_DIR/scripts/party_board.py\""

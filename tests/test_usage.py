@@ -687,6 +687,49 @@ class TmuxIntegrationTests(unittest.TestCase):
         subprocess.run(["python3", str(ROOT / "scripts/usage_top.py"), "configure"],
                        env=self.environment, capture_output=True, text=True, check=True)
 
+    def hud_panes(self, window):
+        rows = self.tmux(
+            "list-panes", "-t", window, "-F",
+            "#{pane_id} #{pane_top} #{pane_width} #{?@agent_usage_header,1,0} "
+            "#{?@agent_party_sidebar_pane,1,0}").stdout.splitlines()
+        return [row.split() for row in rows]
+
+    def disable_hud(self):
+        self.tmux("set-option", "-g", "@agent_usage_top", "off")
+        self.tmux("set-option", "-g", "@agent_party_sidebar", "off")
+        for script in ("usage_top", "party_sidebar"):
+            subprocess.run(["python3", str(ROOT / "scripts" / f"{script}.py"), "configure"],
+                           env=self.environment, capture_output=True, text=True, check=False)
+
+    def test_hud_toggle_hides_and_shows_strip_and_sidebar_together(self):
+        self.addCleanup(self.disable_hud)
+        self.tmux("set-option", "-g", "@agent_hud_key", "B")
+        self.addCleanup(self.tmux, "set-option", "-gu", "@agent_hud_key")
+        subprocess.run(["/bin/bash", str(ROOT / "agent-usage.tmux")],
+                       env=self.environment, capture_output=True, text=True, check=True)
+        self.assertIn("hud.py", self.tmux("list-keys", "-T", "prefix", "B").stdout)
+        window = self.tmux("display-message", "-p", "#{window_id}").stdout.strip()
+        work = self.tmux("display-message", "-p", "#{pane_id}").stdout.strip()
+        width = self.tmux("display-message", "-p", "#{window_width}").stdout.strip()
+        self.disable_hud()
+        self.assertEqual([pane[0] for pane in self.hud_panes(window)], [work])
+        subprocess.run(["python3", str(ROOT / "scripts/hud.py"), "toggle"],
+                       env=self.environment, capture_output=True, text=True, check=True)
+        panes = self.hud_panes(window)
+        self.assertEqual(len(panes), 3)
+        strip = [pane for pane in panes if pane[3] == "1"]
+        self.assertEqual(len(strip), 1)
+        self.assertEqual(strip[0][1:3], ["0", width])
+        self.assertEqual(len([pane for pane in panes if pane[4] == "1"]), 1)
+        self.assertIn(work, [pane[0] for pane in panes])
+        self.assertEqual(self.tmux("show-option", "-gqv", "@agent_usage_top").stdout.strip(), "on")
+        self.assertEqual(self.tmux("show-option", "-gqv", "@agent_party_sidebar").stdout.strip(), "on")
+        subprocess.run(["python3", str(ROOT / "scripts/hud.py"), "toggle"],
+                       env=self.environment, capture_output=True, text=True, check=True)
+        self.assertEqual([pane[0] for pane in self.hud_panes(window)], [work])
+        self.assertEqual(self.tmux("show-option", "-gqv", "@agent_usage_top").stdout.strip(), "off")
+        self.assertEqual(self.tmux("show-option", "-gqv", "@agent_party_sidebar").stdout.strip(), "off")
+
     def test_failed_custom_command_is_na_not_zero(self):
         self.tmux("set-option", "-g", "@agent_usage_cmd_copilot", "exit 1")
         result = subprocess.run(

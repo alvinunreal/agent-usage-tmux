@@ -35,11 +35,6 @@ def configure() -> None:
     ensure()
 
 
-def toggle() -> None:
-    tmux("set-option", "-g", "@agent_party_sidebar", "off" if enabled() else "on")
-    configure()
-
-
 def ensure() -> None:
     with (cache_directory() / "sidebar.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -68,7 +63,7 @@ def ensure() -> None:
 
 
 def main() -> None:
-    {"configure": configure, "ensure": ensure, "toggle": toggle}[sys.argv[1] if len(sys.argv) > 1 else "ensure"]()
+    {"configure": configure, "ensure": ensure}[sys.argv[1] if len(sys.argv) > 1 else "ensure"]()
 
 
 if __name__ == "__main__":

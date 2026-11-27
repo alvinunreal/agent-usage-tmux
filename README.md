@@ -26,6 +26,7 @@ set -g @agent_usage_window_claude weekly
 set -g @agent_usage_window_codex weekly
 set -g @agent_usage_window_opencodego monthly
 set -g @agent_usage_window_antigravity weekly
+set -g @agent_hud_key B
 run-shell ~/repos/tmux-agent-usage/agent-usage.tmux
 bind u display-popup -w 90% -h 80% -T " Agent usage " -s "bg=black,fg=colour252" -S "bg=black,fg=colour39" -E 'bash "$HOME/repos/tmux-agent-usage/scripts/usage_popup.sh"'
 ```
@@ -39,9 +40,10 @@ bind u display-popup -w 90% -h 80% -T " Agent usage " -s "bg=black,fg=colour252"
 - Codex details also show available usage-reset credits and each expiry date/countdown. This inventory is read-only and never redeems a reset; unavailable inventory is reported separately from quota errors.
 - New windows get the usage pane automatically. Reloads do not duplicate it; layout changes and resizes keep it at the top. Zooming a work pane temporarily hides it.
 - Set `@agent_usage_top off` and reload the plugin to remove usage panes and their lifecycle hooks. Normal work panes and status options are left untouched.
+- `@agent_hud_key` binds one key that shows or hides the whole HUD: the top usage strip together with the agent sidebar (34 columns on the left). Both start hidden, and the single key keeps the two panes in step. The state persists in `@agent_usage_top` and `@agent_party_sidebar`, so a plain reload restores whatever the last press left on screen.
 - Individual placeholders remain available for traditional status-left/right layouts: `#{claude_usage}`, `#{codex_usage}`, `#{copilot_usage}`, `#{opencodego_usage}`, `#{antigravity_usage}`, and `#{grok_usage}`.
 - `#{agent_usage}` retains the original Claude/Codex pair. `#{agent_usage_all}` displays all six.
-- The dashboard opens instantly from cached readings and never fetches; the top strip and status bars refresh the cache.
+- The dashboard opens from cached readings; the top strip and status bars refresh the cache. Readings older than 10 minutes (strip off or hidden) are fetched in parallel when the popup opens, so it never shows a days-old error.
 - The dashboard and bars share one private cache per provider in `${XDG_CACHE_HOME:-~/.cache}/agent-usage-tmux`. Successful snapshots last 120 seconds; failures last 30 seconds. Credentials are never cached.
 - Traditional status widgets support right-click **Refresh now** to bypass cached snapshots. The top strip is non-interactive; changing `@agent_usage_nonce` forces a fresh snapshot on its next refresh.
 - The plugin preserves your `status-interval`, existing bindings outside usage bars, and mouse preference. Top panes refresh only in active windows and do not receive keyboard input.

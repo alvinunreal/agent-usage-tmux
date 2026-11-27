@@ -2,12 +2,17 @@
 """Detailed, cached usage dashboard for tmux popups."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import sys
 import time
 
 sys.dont_write_bytecode = True
-from usage_data import LABELS, PROVIDERS, WINDOWS, stored_usage
+from usage_data import LABELS, PROVIDERS, WINDOWS, cached_usage, stored_usage
+
+# Older than this, the strip is not keeping the cache warm (it is off or hidden),
+# so the popup fetches instead of showing a reading that may be days old.
+STALE_AFTER = 600
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -121,9 +126,15 @@ def main() -> None:
     providers = PROVIDERS if args.provider == "all" else (args.provider,)
     print(f"{BOLD}AGENT USAGE{RESET}  {DIM}Account quotas · remaining allowance{RESET}", flush=True)
     print(f"\n  {DIM}{'Window':<32} {'Left':>4}  {'':<{BAR_WIDTH}}    Resets in{RESET}")
+    readings = {provider: stored_usage(provider) for provider in providers}
+    stale = [p for p, d in readings.items() if time.time() - d.get("fetched_at", 0) > STALE_AFTER]
+    if stale:
+        # cached_usage keeps the shared lock, TTLs and Retry-After, so this cannot hammer providers.
+        with ThreadPoolExecutor(len(stale)) as pool:
+            readings.update(zip(stale, pool.map(lambda p: cached_usage(p, args.nonce), stale)))
     ages = []
     for provider in providers:
-        data = stored_usage(provider)
+        data = readings[provider]
         provider_page(provider, data)
         ages.append(time.time() - data.get("fetched_at", time.time()))
     oldest = int(max(ages, default=0))

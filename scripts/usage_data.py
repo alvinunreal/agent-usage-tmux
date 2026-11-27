@@ -560,7 +560,7 @@ def cache_directory() -> Path:
 
 
 def stored_usage(provider: str) -> dict:
-    """Last cached snapshot without fetching; the popup never triggers network calls."""
+    """Last cached snapshot without fetching; the popup refetches only readings older than STALE_AFTER."""
     try:
         return read_json(cache_directory() / f"{provider}.json")
     except (OSError, json.JSONDecodeError):
